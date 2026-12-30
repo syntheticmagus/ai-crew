@@ -28,7 +28,7 @@ an allowlisted environment — no crew secrets — and the tokens file
 lives outside the workspace at `~/.config/ai-crew/tokens.json` (0600).
 Inside the VM the workspace is otherwise unrestricted.
 
-### Operator minting procedure (Justin)
+### Operator minting procedure
 
 Minting is an operator step, run where the captain user password
 legitimately lives:
