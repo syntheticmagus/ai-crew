@@ -4,7 +4,7 @@ import { generateIdentity } from './name-generator'
 import { TokenStore, ActorRecord, saveTokenStore } from './actor-store'
 
 // ── Operator bootstrap ─────────────────────────────────────────────────────────
-// Run by Justin (the operator) wherever the captain user password
+// Run by the operator wherever the captain user password
 // legitimately lives — NEVER on the crew VM. Ensures the seven agent
 // actors exist, mints fresh scoped tokens, revokes predecessors, and
 // writes the tokens file for provisioning onto the VM.
