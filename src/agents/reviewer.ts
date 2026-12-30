@@ -3,6 +3,7 @@ import type { ApiClient, Task, Proposal } from '../client/api-client'
 import type { TeamConfig } from '../config/types'
 import type { GitManager } from '../git/git-manager'
 import { AgentHarness, ActivationContext } from './base-agent'
+import { buildShellEnv } from './tools/shell-env'
 
 // ── Reviewer ───────────────────────────────────────────────────────────────────
 // Working phase: reviews implementations. Approves (squash-merge) or returns for changes.
@@ -139,7 +140,7 @@ After approving+merging, or requesting changes, or escalating to PM — stop.`
           ':(exclude)*.lock',
           ':(exclude)*.min.js',
           ':(exclude)package-lock.json',
-        ], { cwd: this.gitManager.getRepoPath(), encoding: 'utf-8', timeout: 15_000 })
+        ], { cwd: this.gitManager.getRepoPath(), encoding: 'utf-8', timeout: 15_000, env: buildShellEnv() })
         if (diff.trim()) {
           const truncated = diff.length > 50_000
             ? diff.slice(0, 50_000) + '\n\n[diff truncated — use read_file to inspect individual files]'

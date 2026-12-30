@@ -67,7 +67,7 @@ export function buildServerToolDefinitions(): OpenAI.ChatCompletionTool[] {
         },
       },
     },
-    // complete_project intentionally omitted — that endpoint is user-only (returns 403 for agents).
+    // Project completion is user-only in captain; no tool for it here.
     // Re-enable here once the server supports AI-initiated project completion.
 
     // ── Boards ─────────────────────────────────────────────────────────────────
@@ -280,9 +280,6 @@ export async function dispatchServerTool(
         args['proposal_id'] as string,
         args['content'] as string,
       )
-    }
-    case 'complete_project': {
-      return client.completeProject(args['project_id'] as string)
     }
     case 'get_board': {
       return client.getBoard(args['board_id'] as string)

@@ -43,16 +43,13 @@ export class SoftwareTeamProcess {
   private assessedProjectIds = new Set<string>()
 
   private readonly agents: Record<Role, AgentHarness>
-  private readonly userClient: ApiClient
 
   constructor(
     private readonly config: TeamConfig,
     private readonly tokenStore: TokenStore,
     private readonly clientByRole: Record<Role, ApiClient>,
     private readonly workspaceManager: WorkspaceManager,
-    userClient: ApiClient,
   ) {
-    this.userClient = userClient
     this.agents = this.buildAgents()
   }
 
@@ -414,7 +411,7 @@ export class SoftwareTeamProcess {
       actorIdByRole: Object.fromEntries(
         Object.entries(this.tokenStore.actors).map(([role, rec]) => [role, rec.actorId])
       ) as Record<Role, string>,
-      userActorId: await this.getUserActorId(),
+      userActorId: this.tokenStore.userActorId,
       endpoints: this.config.endpoints,
     }
 
@@ -629,7 +626,7 @@ export class SoftwareTeamProcess {
     for (const [id, rec] of this.projects) {
       projects[id] = { ...rec }
     }
-    await saveProcessState({ projects, currentWorkProjectId: this.currentWorkProjectId })
+    await saveProcessState(this.config.stateFile, { projects, currentWorkProjectId: this.currentWorkProjectId })
   }
 
   // ── Startup recovery ───────────────────────────────────────────────────────
@@ -640,7 +637,7 @@ export class SoftwareTeamProcess {
    * before restoring it. Stale or missing projects are silently dropped.
    */
   private async recoverState(): Promise<void> {
-    const saved = await loadProcessState()
+    const saved = await loadProcessState(this.config.stateFile)
     if (!saved) return
 
     console.log(`[process] Recovering state — ${Object.keys(saved.projects).length} project(s) found`)
@@ -705,7 +702,7 @@ export class SoftwareTeamProcess {
 
     if (this.projects.size === 0) {
       console.log('[process] No recoverable projects — starting fresh')
-      await clearProcessState()
+      await clearProcessState(this.config.stateFile)
     }
   }
 
@@ -838,17 +835,12 @@ export class SoftwareTeamProcess {
 
   private async getProposalForProject(projectId: string, record: ProjectRecord): Promise<Proposal | null> {
     if (!record.proposalId) return null
-    const client = this.clientByRole[Role.Executive]
+    // List as the Architect: captain shows an agent only its OWN
+    // proposals, and the Architect is the author. (Listing as the
+    // Executive returned nothing under roster/own-proposal scoping.)
+    const client = this.clientByRole[Role.Architect]
     const proposals = await client.listProposals(projectId)
     return proposals.data.find(p => p.id === record.proposalId) ?? null
-  }
-
-  private cachedUserActorId: string | null = null
-  private async getUserActorId(): Promise<string> {
-    if (this.cachedUserActorId) return this.cachedUserActorId
-    const me = await this.userClient.me()
-    this.cachedUserActorId = me.id
-    return me.id
   }
 }
 

@@ -1,15 +1,15 @@
 import * as fs from 'fs/promises'
+import * as path from 'path'
 
 // ── Process state persistence ──────────────────────────────────────────────────
-// Saves the multi-project registry to .process-state.json so the team can
+// Saves the multi-project registry to the process-state file (next to the
+// tokens file, outside the agent-accessible workspace) so the team can
 // resume all in-flight work after a kill/restart without losing track of any
-// project. Pattern mirrors actor-store.ts: atomic write via tmp → rename.
+// project. Atomic write via tmp → rename, 0600.
 //
 // Schema v2 replaces the v1 single-project schema. Any v1 file is discarded
 // on load (the team will re-discover projects from the server).
 
-const STATE_FILE     = '.process-state.json'
-const STATE_FILE_TMP = '.process-state.json.tmp'
 
 export type ProjectRecord = {
   /** 'bidding'    — Architect has submitted a proposal, awaiting selection.
@@ -42,15 +42,22 @@ export type ProcessStateFile = {
   currentWorkProjectId: string | null
 }
 
-export async function saveProcessState(data: Omit<ProcessStateFile, 'schemaVersion'>): Promise<void> {
+export async function saveProcessState(
+  stateFile: string,
+  data: Omit<ProcessStateFile, 'schemaVersion'>,
+): Promise<void> {
   const payload: ProcessStateFile = { schemaVersion: 2, ...data }
-  await fs.writeFile(STATE_FILE_TMP, JSON.stringify(payload, null, 2), 'utf-8')
-  await fs.rename(STATE_FILE_TMP, STATE_FILE)
+  const tmp = `${stateFile}.tmp`
+  await fs.mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 })
+  await fs.writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf-8', mode: 0o600 })
+  await fs.chmod(tmp, 0o600)
+  await fs.rename(tmp, stateFile)
+  await fs.chmod(stateFile, 0o600)
 }
 
-export async function loadProcessState(): Promise<ProcessStateFile | null> {
+export async function loadProcessState(stateFile: string): Promise<ProcessStateFile | null> {
   try {
-    const raw = await fs.readFile(STATE_FILE, 'utf-8')
+    const raw = await fs.readFile(stateFile, 'utf-8')
     const parsed = JSON.parse(raw) as ProcessStateFile
     if (parsed.schemaVersion !== 2) return null
     return parsed
@@ -59,6 +66,6 @@ export async function loadProcessState(): Promise<ProcessStateFile | null> {
   }
 }
 
-export async function clearProcessState(): Promise<void> {
-  try { await fs.unlink(STATE_FILE) } catch { /* already gone — ignore */ }
+export async function clearProcessState(stateFile: string): Promise<void> {
+  try { await fs.unlink(stateFile) } catch { /* already gone — ignore */ }
 }

@@ -21,8 +21,12 @@ export type ModelEndpoint = {
   name: string
   /** Base URL for the OpenAI-compatible API */
   base_url: string
-  /** Name of the environment variable that holds the API key */
-  api_key_env: string
+  /**
+   * Name of the environment variable that holds the API key. Optional:
+   * a named route (e.g. via harbor/Caddy) may inject auth itself, in
+   * which case the crew needs no key at all.
+   */
+  api_key_env?: string
   /** Capability tags this endpoint can serve — must include at least one of the role capability tags */
   role_suitability: string[]
   /** Rough cost per million tokens, for logging/reporting */
@@ -47,32 +51,43 @@ export type ResolvedEndpoint = Omit<ModelEndpoint, 'api_key_env'> & {
 
 export type TeamConfig = {
   server: {
-    /** Full base URL of the ai_captain server, e.g. http://localhost:3000 */
+    /**
+     * Full base URL of the ai_captain server — a named route or interior
+     * address, e.g. http://captain.internal. The crew holds only scoped
+     * agent tokens for it; the user password never reaches the crew VM.
+     */
     baseUrl: string
-    /** Password for the single user account — used only during actor bootstrapping */
-    userPassword: string
   }
   /** All model endpoints, with api keys already resolved from environment variables */
   endpoints: ResolvedEndpoint[]
   /** Absolute path to the directory where project repos will be checked out/built */
   workDir: string
-  /** Path to the .tokens.json file */
+  /** Path to the operator-provisioned tokens file (0600, outside the workspace) */
   tokensFile: string
+  /** Path to the process-state file (next to the tokens file by default) */
+  stateFile: string
   /** How often to poll the server in milliseconds */
   pollIntervalMs: number
-  /** Optional git-host server for automatic exfiltration of project repos */
-  gitHost?: { url: string; password: string }
+  /** Optional git-host server for automatic exfiltration of project repos.
+   *  `crewPassword` is git-host's CREW_PASSWORD (clone/fetch/push/create;
+   *  cannot list/delete) — never the admin password. */
+  gitHost?: { url: string; crewPassword: string }
   /** Optional ai-harbor integration for deploying web apps through Caddy reverse proxy */
   harbor?: {
-    /** Base URL of the ai-harbor management server, e.g. http://localhost:8090 */
+    /** Base URL of the ai-harbor management API (named route / interior address) */
     url: string
-    /** Bearer token matching MANAGEMENT_AUTH_TOKEN on the ai-harbor server */
-    authToken: string
-    /** LAN IP or hostname of the host machine where ai-crew runs; Caddy proxies to this */
+    /** Scoped harbor agent token (own apps only) — never the admin token */
+    agentToken: string
+    /**
+     * Hostname/IP of this VM as harbor/Caddy dials it (interior-network
+     * address). Harbor rejects loopback/link-local targets for agents.
+     */
     deployHost: string
+    /** Optional public/base URL Caddy serves apps under, for smoke tests */
+    publicUrl?: string
   }
   /**
-   * Generated team identity — populated from .tokens.json after bootstrap.
+   * Generated team identity — populated from the tokens file after load.
    * Undefined if the token store hasn't been loaded yet.
    */
   teamIdentity?: {

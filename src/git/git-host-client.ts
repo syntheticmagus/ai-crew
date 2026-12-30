@@ -16,19 +16,40 @@ export function sanitizeRepoName(name: string): string {
 }
 
 /**
+ * Credential-free remote URL for a git-host repo. The crew password is
+ * NEVER embedded in the URL (it would persist in .git/config, readable
+ * by any agent shell); pushes present it via GIT_ASKPASS scoped to the
+ * push subprocess — see git-manager.ts.
+ */
+export function gitHostRemoteUrl(gitHostUrl: string, repoName: string): string {
+  const baseUrl = new URL(gitHostUrl)
+  return `${baseUrl.protocol}//${baseUrl.host}/${sanitizeRepoName(repoName)}.git`
+}
+
+/** Strip credentials from text before logging (URLs, bare password). */
+export function scrubCredentials(text: string, password?: string): string {
+  let out = text.replace(/(https?:\/\/)[^/@\s]+@/g, '$1')
+  if (password) out = out.split(password).join('[redacted]')
+  out = out.replace(/(https?:\/\/[^:\s/]+):[^@\s]+@/g, '$1:[redacted]@')
+  return out
+}
+
+/**
  * Ensure a repo exists on the git-host server, creating it if necessary.
- * Returns the authenticated HTTP push URL for use as a git remote.
+ * Returns the credential-free HTTP URL for use as a git remote.
+ * Authenticates with git-host's CREW_PASSWORD (create is a crew right;
+ * list/delete are not, and crew never attempts them).
  *
  * Treats HTTP 409 (already exists) as success — idempotent across restarts.
  * Throws on network errors or unexpected HTTP status codes.
  */
 export async function ensureGitHostRepo(
   gitHostUrl: string,
-  password: string,
+  crewPassword: string,
   repoName: string,
 ): Promise<string> {
   const sanitized = sanitizeRepoName(repoName)
-  const credentials = Buffer.from(`git:${password}`).toString('base64')
+  const credentials = Buffer.from(`git:${crewPassword}`).toString('base64')
 
   const response = await fetch(`${gitHostUrl}/api/repos`, {
     method: 'POST',
@@ -44,8 +65,5 @@ export async function ensureGitHostRepo(
     throw new Error(`git-host returned HTTP ${response.status}: ${body}`)
   }
 
-  // Build authenticated remote URL: http://git:password@host/repo.git
-  const baseUrl = new URL(gitHostUrl)
-  const pushUrl = `${baseUrl.protocol}//${encodeURIComponent('git')}:${encodeURIComponent(password)}@${baseUrl.host}/${sanitized}.git`
-  return pushUrl
+  return gitHostRemoteUrl(gitHostUrl, sanitized)
 }

@@ -20,7 +20,7 @@ export type ActivationContext = {
 // ── AgentHarness ───────────────────────────────────────────────────────────────
 
 /**
- * Abstract base class for all six role agents.
+ * Abstract base class for all seven role agents.
  * Implements the OpenAI tool-call loop (one activation = one task wake-up).
  * Subclasses provide: systemPrompt() and optionally override buildContext().
  */

@@ -3,6 +3,7 @@ import * as path from 'path'
 import * as child_process from 'child_process'
 import type OpenAI from 'openai'
 import type { TeamConfig } from '../../config/types'
+import { buildShellEnv } from './shell-env'
 
 // ── PID registry ──────────────────────────────────────────────────────────────
 // Tracks PIDs spawned by start_background_process so stop_process can safely
@@ -287,7 +288,8 @@ export function buildDevToolDefinitions(): OpenAI.ChatCompletionTool[] {
       type: 'function',
       function: {
         name: 'harbor_list_apps',
-        description: 'List all apps currently registered with ai-harbor (the reverse proxy registry). ' +
+        description: 'List this crew\'s own apps currently registered with ai-harbor ' +
+          '(the reverse proxy registry; scoped to the crew agent token). ' +
           'Use before registering or deregistering to check current state.',
         parameters: { type: 'object', properties: {}, required: [] },
       },
@@ -297,7 +299,7 @@ export function buildDevToolDefinitions(): OpenAI.ChatCompletionTool[] {
       function: {
         name: 'harbor_register_app',
         description: 'Register a running web server with ai-harbor so it becomes accessible through ' +
-          'the Caddy reverse proxy. Returns the route path and optional TinyURL. ' +
+          'the Caddy reverse proxy. Returns the route path. ' +
           'The host (machine IP) is injected automatically — do not pass it. ' +
           'Call this after start_background_process confirms the server is up.',
         parameters: {
@@ -325,12 +327,55 @@ export function buildDevToolDefinitions(): OpenAI.ChatCompletionTool[] {
       type: 'function',
       function: {
         name: 'harbor_deregister_app',
-        description: 'Remove an app from ai-harbor, unregistering its Caddy route and TinyURL alias. ' +
+        description: 'Remove an app from ai-harbor, unregistering its Caddy route ' +
+          'and releasing its allocated port. ' +
           'Call this before re-deploying to a new port, or when tearing down a deployment.',
         parameters: {
           type: 'object',
           properties: {
             name: { type: 'string', description: 'App name to deregister.' },
+          },
+          required: ['name'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'harbor_allocate_port',
+        description:
+          'Ask ai-harbor to allocate a collision-free TCP port for an app name ' +
+          '(POST /api/ports). Identity comes from the crew agent token — never ' +
+          'supply an owner. Returns {success, name, owner, port, existing, ' +
+          'allocated_at}; re-requesting the same name returns the same port ' +
+          'with existing:true. Flow: request port, bind the app to it, then ' +
+          'harbor_register_app. Deregistering the app releases the allocation. ' +
+          'Always request the port from harbor instead of picking one yourself.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: {
+              type: 'string',
+              description: 'App name the port is for (the project slug you will register).',
+            },
+          },
+          required: ['name'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'harbor_release_port',
+        description:
+          'Release this crew\'s harbor port allocation for an app name ' +
+          '(DELETE /api/ports/:name). Deregistering an app already releases ' +
+          'its allocation; use this only to abandon an allocation without ' +
+          'registering. Returns 404 if no allocation is held.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'App name whose port allocation to release.' },
           },
           required: ['name'],
         },
@@ -565,6 +610,7 @@ export async function dispatchDevTool(
         shell: true,   // resolve npm/node via PATH; returns shell PID
         detached: true, // process group leader — kill /T will reach children
         stdio: 'ignore',
+        env: buildShellEnv(), // allowlist only — never crew secrets
       })
       child.unref() // don't keep the team event loop alive waiting for this
 
@@ -664,9 +710,9 @@ export async function dispatchDevTool(
           const escaped = glob
             .replace(/\\/g, '/')
             .replace(/[.+^${}()|[\]]/g, '\\$&')  // escape regex special chars except * ?
-            .replace(/\*\*/g, ' ')           // temporarily replace **
+            .replace(/\*\*/g, '\u0000')           // temporarily replace **
             .replace(/\*/g, '[^/]*')              // * matches within one segment
-            .replace(/ /g, '.*')             // ** matches across segments
+            .replace(/\u0000/g, '.*')             // ** matches across segments
             .replace(/\?/g, '[^/]')
           globRegex = new RegExp(escaped + '$')
         } catch {
@@ -803,52 +849,48 @@ export async function dispatchDevTool(
     }
 
     case 'harbor_list_apps': {
-      if (!config.harbor) return { error: 'Harbor not configured — HARBOR_URL, HARBOR_AUTH_TOKEN, and HARBOR_DEPLOY_HOST are required.' }
-      try {
-        const res = await fetch(`${config.harbor.url}/api/apps`, {
-          headers: { Authorization: `Bearer ${config.harbor.authToken}` },
-          signal: AbortSignal.timeout(10_000),
-        })
-        return await res.json()
-      } catch (err) {
-        return { error: `Harbor request failed: ${String(err)}` }
-      }
+      if (!config.harbor) return { error: HARBOR_NOT_CONFIGURED }
+      return harborRequest(config, 'GET', '/api/apps')
+    }
+
+    case 'harbor_allocate_port': {
+      if (!config.harbor) return { error: HARBOR_NOT_CONFIGURED }
+      const appName = args['name'] as string
+      // Harbor port-allocation contract (ai-harbor#2): identity from the
+      // agent token only; caller supplies the app name, never an owner.
+      //   POST /api/ports {"name"}
+      //   → 201 {success,name,owner,port,existing:false,allocated_at}
+      //   → 200 same port, existing:true (idempotent re-request)
+      //   errors: 400 invalid/reserved name, 401 bad token,
+      //           409 range exhausted, 429 per-agent cap
+      return harborRequest(config, 'POST', '/api/ports', { name: appName })
+    }
+
+    case 'harbor_release_port': {
+      if (!config.harbor) return { error: HARBOR_NOT_CONFIGURED }
+      const appName = args['name'] as string
+      // DELETE /api/ports/:name → 200 {..., released:true}; 404 if none held.
+      return harborRequest(
+        config, 'DELETE', `/api/ports/${encodeURIComponent(appName)}`,
+      )
     }
 
     case 'harbor_register_app': {
-      if (!config.harbor) return { error: 'Harbor not configured — HARBOR_URL, HARBOR_AUTH_TOKEN, and HARBOR_DEPLOY_HOST are required.' }
+      if (!config.harbor) return { error: HARBOR_NOT_CONFIGURED }
       const appName = args['name'] as string
       const appPort = args['port'] as number
       const appDesc = args['description'] as string | undefined
-      try {
-        const res = await fetch(`${config.harbor.url}/api/apps`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${config.harbor.authToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ name: appName, port: appPort, host: config.harbor.deployHost, description: appDesc }),
-          signal: AbortSignal.timeout(15_000),
-        })
-        return await res.json()
-      } catch (err) {
-        return { error: `Harbor request failed: ${String(err)}` }
-      }
+      return harborRequest(config, 'POST', '/api/apps', {
+        name: appName, port: appPort, host: config.harbor.deployHost, description: appDesc,
+      })
     }
 
     case 'harbor_deregister_app': {
-      if (!config.harbor) return { error: 'Harbor not configured — HARBOR_URL, HARBOR_AUTH_TOKEN, and HARBOR_DEPLOY_HOST are required.' }
+      if (!config.harbor) return { error: HARBOR_NOT_CONFIGURED }
       const appName = args['name'] as string
-      try {
-        const res = await fetch(`${config.harbor.url}/api/apps/${encodeURIComponent(appName)}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${config.harbor.authToken}` },
-          signal: AbortSignal.timeout(10_000),
-        })
-        return await res.json()
-      } catch (err) {
-        return { error: `Harbor request failed: ${String(err)}` }
-      }
+      return harborRequest(
+        config, 'DELETE', `/api/apps/${encodeURIComponent(appName)}`,
+      )
     }
 
     default:
@@ -857,6 +899,34 @@ export async function dispatchDevTool(
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
+
+const HARBOR_NOT_CONFIGURED =
+  'Harbor not configured — HARBOR_URL, HARBOR_AGENT_TOKEN, and HARBOR_DEPLOY_HOST are required.'
+
+/** Harbor management API call with the scoped agent token (own apps only). */
+async function harborRequest(
+  config: TeamConfig,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<unknown> {
+  try {
+    const res = await fetch(`${config.harbor!.url}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${config.harbor!.agentToken}`,
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return { error: `Harbor ${method} ${path} → HTTP ${res.status}`, detail: data }
+    return data
+  } catch (err) {
+    return { error: `Harbor request failed: ${String(err)}` }
+  }
+}
 
 function resolvePath(p: string, workDir: string): string {
   // path.resolve normalises .. components and handles both relative and absolute inputs.
@@ -886,7 +956,7 @@ async function killListeningPid(port: number): Promise<{ killed: boolean; messag
     : `lsof -ti tcp:${port} -sTCP:LISTEN`
 
   const raw = await new Promise<string>(resolve => {
-    child_process.exec(netstatCmd, (_err, stdout) => resolve(stdout ?? ''))
+    child_process.exec(netstatCmd, { env: buildShellEnv() }, (_err, stdout) => resolve(stdout ?? ''))
   })
 
   let pid: number | undefined
@@ -914,7 +984,7 @@ function killByPid(pid: number): Promise<{ killed: boolean; message: string }> {
       ? `taskkill /PID ${pid} /T /F`   // /T kills the process tree (shell → node child)
       : `kill -- -${pid}`              // negative PID kills the process group on POSIX
 
-    child_process.exec(killCmd, (err) => {
+    child_process.exec(killCmd, { env: buildShellEnv() }, (err) => {
       if (err) {
         resolve({ killed: false, message: `Failed to kill PID ${pid}: ${err.message}` })
       } else {
@@ -929,7 +999,7 @@ const MAX_SHELL_STDERR = 10_000
 
 function runShell(command: string, cwd: string, timeoutMs: number): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise(resolve => {
-    child_process.exec(command, { cwd, timeout: timeoutMs, encoding: 'utf-8' }, (err, stdout, stderr) => {
+    child_process.exec(command, { cwd, timeout: timeoutMs, encoding: 'utf-8', env: buildShellEnv() }, (err, stdout, stderr) => {
       let outTrimmed = (stdout ?? '').trim()
       let errTrimmed = (stderr ?? '').trim()
       if (outTrimmed.length > MAX_SHELL_STDOUT)

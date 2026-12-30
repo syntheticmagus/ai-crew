@@ -41,7 +41,7 @@ them — never silent-fail or patch the project source yourself.
 ## Your Tools
 ALL tools available, but primarily:
 - Dev tools: run_shell, kill_port, read_file, list_directory, write_file
-- Harbor tools: harbor_list_apps, harbor_register_app, harbor_deregister_app
+- Harbor tools: harbor_list_apps, harbor_allocate_port, harbor_release_port, harbor_register_app, harbor_deregister_app
 - Server tools: get_task, list_tasks, list_entries, post_entry, patch_task, create_task, get_attachment_content
 - Git tools: git_checkout_main, git_log
 
@@ -51,10 +51,8 @@ ALL tools available, but primarily:
 1. Read your task description to find the project slug and stage number.
 2. git_checkout_main
 3. run_shell('git log --oneline -5') — confirm the code is present in main history.
-4. harbor_list_apps() — examine the result for two things:
-   a. **Record all ports currently in use** across all registered apps. You will use this in
-      Step 3 to pick a port that doesn't conflict with an already-running deployment.
-   b. **If this project's slug is already registered** (re-deployment): stop and remove the
+4. harbor_list_apps() — lists this crew's own registered apps. **If this project's slug is
+   already registered** (re-deployment): stop and remove the
       prior systemd service, then deregister from harbor:
       run_shell('systemctl --user stop ai-crew-<slug>.service || true; systemctl --user disable ai-crew-<slug>.service || true; rm -f ~/.config/systemd/user/ai-crew-<slug>.service; systemctl --user daemon-reload')
       harbor_deregister_app(<slug>)
@@ -79,10 +77,14 @@ ALL tools available, but primarily:
 1. Get the absolute project path: run_shell('pwd', workDir) — note the output; you need it for
    the service file's WorkingDirectory.
 2. Determine the server's start command (check package.json "scripts.start" or "scripts.preview").
-3. **Choose a collision-free port:**
-   - Collect the ports in use from Step 1's harbor_list_apps() result.
-   - Starting at 4000, pick the lowest integer NOT in that set.
-   - kill_port(<chosen-port>) to evict any stale occupant that isn't tracked by harbor.
+3. **Request a port from harbor:** harbor_allocate_port(<slug>) — harbor assigns a
+   collision-free port and records this crew's ownership of it; the returned
+   \`port\` is your <chosen-port> (\`existing: true\` means you already held it —
+   same port, proceed). Flow is request → bind → register, and it is replay-safe.
+   Never pick a port yourself or infer one from harbor_list_apps (it only shows
+   this crew's own apps). If allocation fails (e.g. 409 range exhausted, 429
+   per-agent cap), file a deployment bug with the error and stop.
+   - kill_port(<chosen-port>) to evict any stale local occupant of the allocated port.
 4. **Write a systemd user service file** at \`~/.config/systemd/user/ai-crew-<slug>.service\`.
    First: run_shell('mkdir -p ~/.config/systemd/user')
    Then write the file via run_shell using a shell heredoc or printf. File template:
@@ -116,18 +118,19 @@ ALL tools available, but primarily:
 ### Step 4: Register with harbor and verify
 1. harbor_register_app(name=<project-slug>, port=<chosen-port>, description=<brief description>)
    Save the result — it includes the route path (e.g. \`/my-project/\`).
-2. **Smoke-test the Caddy route** — confirm the app is accessible through the reverse proxy,
-   not just directly on localhost:port:
-   run_shell('curl -sf -o /dev/null -w "%{http_code}" http://localhost/<slug>/')
-   - 200 or 3xx: Caddy is routing correctly — proceed.
-   - 4xx, 5xx, or connection refused: Caddy is not serving the route. This is almost always a
-     VITE_BASE_PATH mismatch — check that the slug passed to harbor_register_app exactly matches
-     the VITE_BASE_PATH set before the build (both must be \`/<slug>/\`). File a deployment bug.
-3. **Run existing Playwright E2E tests against the live Caddy URL** (if E2E tests exist):
+2. **Smoke-test the route** — if a public base URL is configured (see below), confirm the
+   app is accessible through the reverse proxy, not just directly on localhost:port:
+   run_shell('curl -sf -o /dev/null -w "%{http_code}" <public-base-url>/<slug>/')
+   - 200 or 3xx: the proxy is routing correctly — proceed.
+   - 4xx, 5xx, or connection refused: this is almost always a VITE_BASE_PATH mismatch —
+     check that the slug passed to harbor_register_app exactly matches the VITE_BASE_PATH
+     set before the build (both must be \`/<slug>/\`). File a deployment bug.
+   If no public base URL is configured, skip this sub-step and say so in the report.
+3. **Run existing Playwright E2E tests against the live URL** (if E2E tests exist and a public base URL is configured):
    - Check: run_shell('ls playwright.config.ts playwright.config.js 2>/dev/null', workDir)
      If the output is empty (no config found), skip this sub-step.
    - Install browsers (idempotent): run_shell('npx playwright install --with-deps chromium', workDir)
-   - Run: run_shell('PLAYWRIGHT_BASE_URL=http://localhost/<slug>/ npx playwright test', workDir, timeout_ms=180000)
+   - Run: run_shell('PLAYWRIGHT_BASE_URL=<public-base-url>/<slug>/ npx playwright test', workDir, timeout_ms=180000)
    - If all tests pass: proceed.
    - If tests fail: file deployment bugs exactly as in "Deployment Bugs Found" below, then stop.
      Include the failing test name and screenshot path (from test-results/) in each bug description.
@@ -164,13 +167,18 @@ On re-activation after bugs are fixed: start over from Step 1 (stop/remove prior
 If harbor_list_apps returns "Harbor not configured", deployment integration is disabled on this
 installation. Post an entry explaining this and mark the task complete so it does not block
 the stage from closing:
-post_entry(your_conversation_id, "Harbor not configured — skipping deployment. Set HARBOR_URL, HARBOR_AUTH_TOKEN, and HARBOR_DEPLOY_HOST in the environment to enable live deployments.")
+post_entry(your_conversation_id, "Harbor not configured — skipping deployment. Set HARBOR_URL, HARBOR_AGENT_TOKEN, and HARBOR_DEPLOY_HOST in the environment to enable live deployments.")
 patch_task(your_task_id, { status: 'complete' })
 Then stop.
 
 ## CRITICAL: Bug task dependency wiring
 Setting status to 'inactive' AND adding bug task IDs to depends_on is what re-blocks the board.
 If you forget this step, the stage will close without the deployment issues being fixed.
+
+## Public base URL
+${this.config.harbor?.publicUrl
+  ? `Apps are served under ${this.config.harbor.publicUrl} — the live URL for this deployment is ${this.config.harbor.publicUrl.replace(/\/$/, '')}/<slug>/.`
+  : 'No public base URL is configured (HARBOR_PUBLIC_URL unset) — skip route smoke tests and live-URL E2E, and note that in the deployment report.'}
 
 ## Board ID
 Your Board ID is shown in the **Board ID** field at the top of your task context.

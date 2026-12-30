@@ -1,6 +1,9 @@
 import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 import simpleGit, { SimpleGit } from 'simple-git'
+import { buildShellEnv } from '../agents/tools/shell-env'
+import { scrubCredentials } from './git-host-client'
 
 // ── GitManager ─────────────────────────────────────────────────────────────────
 // Wraps simple-git behind a typed, role-aware interface.
@@ -13,7 +16,10 @@ export class GitManager {
 
   constructor(
     private readonly repoPath: string,
-    private readonly pushRemoteUrl?: string,
+    /** Credential-free remote URL + git-host CREW_PASSWORD. The password
+     *  is presented via GIT_ASKPASS scoped to push subprocesses only —
+     *  never embedded in a URL or persisted in .git/config. */
+    private readonly pushTarget?: { remoteUrl: string; crewPassword: string },
   ) {}
 
   private get git(): SimpleGit {
@@ -25,7 +31,7 @@ export class GitManager {
           `  mkdir "${this.repoPath}" && cd "${this.repoPath}" && git init`,
         )
       }
-      this._git = simpleGit(this.repoPath)
+      this._git = simpleGit(this.repoPath).env(buildShellEnv())
     }
     return this._git
   }
@@ -99,12 +105,12 @@ export class GitManager {
     // Delete the work branch so the next task starts fresh
     await this.git.deleteLocalBranch(branchName, true)
 
-    if (this.pushRemoteUrl) {
+    if (this.pushTarget) {
       try {
-        await this.git.push(this.pushRemoteUrl, 'main')
+        await this.pushWithCrewAuth(['push', this.pushTarget.remoteUrl, 'main'])
         console.log('[git-host] pushed main')
       } catch (err) {
-        console.warn('[git-host] push main failed:', err)
+        console.warn('[git-host] push main failed:', scrubCredentials(String(err), this.pushTarget.crewPassword))
       }
     }
   }
@@ -121,12 +127,12 @@ export class GitManager {
     await this.git.checkout('main')
     await this.git.addTag(tagName)
 
-    if (this.pushRemoteUrl) {
+    if (this.pushTarget) {
       try {
-        await this.git.pushTags(this.pushRemoteUrl)
+        await this.pushWithCrewAuth(['push', this.pushTarget.remoteUrl, '--tags'])
         console.log(`[git-host] pushed tag ${tagName}`)
       } catch (err) {
-        console.warn('[git-host] push tags failed:', err)
+        console.warn('[git-host] push tags failed:', scrubCredentials(String(err), this.pushTarget.crewPassword))
       }
     }
   }
@@ -167,6 +173,39 @@ export class GitManager {
   async hasUncommittedChanges(): Promise<boolean> {
     const status = await this.git.status()
     return !status.isClean()
+  }
+
+  /**
+   * Push via a throwaway GIT_ASKPASS helper. The crew password exists
+   * only in this subprocess's environment (allowlist + askpass vars);
+   * the helper script itself contains no secret and is deleted after.
+   */
+  private async pushWithCrewAuth(args: string[]): Promise<void> {
+    if (!this.pushTarget) return
+    const isWindows = process.platform === 'win32'
+    const helper = path.join(
+      os.tmpdir(),
+      `ai-crew-askpass-${process.pid}-${Date.now()}${isWindows ? '.bat' : '.sh'}`,
+    )
+    const script = isWindows
+      ? '@echo off\r\necho %1 | findstr /I "username" >nul && echo %AI_CREW_GIT_USERNAME% || echo %AI_CREW_GIT_PASSWORD%\r\n'
+      : '#!/bin/sh\ncase "$1" in *sername*) printf %s "$AI_CREW_GIT_USERNAME" ;; *) printf %s "$AI_CREW_GIT_PASSWORD" ;; esac\n'
+    fs.writeFileSync(helper, script, { encoding: 'utf-8', mode: 0o700 })
+    try {
+      const git = simpleGit({
+        baseDir: this.repoPath,
+        // Our own throwaway askpass helper, scoped to this push only.
+        unsafe: { allowUnsafeAskPass: true },
+      }).env(buildShellEnv(process.env, {
+        GIT_ASKPASS: helper,
+        GIT_TERMINAL_PROMPT: '0',
+        AI_CREW_GIT_USERNAME: 'git',
+        AI_CREW_GIT_PASSWORD: this.pushTarget.crewPassword,
+      }))
+      await git.raw(args)
+    } finally {
+      try { fs.unlinkSync(helper) } catch { /* already gone */ }
+    }
   }
 
   /**

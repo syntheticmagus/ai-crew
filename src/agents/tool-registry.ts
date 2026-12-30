@@ -63,7 +63,7 @@ export async function dispatchTool(
 // ── Tool routing sets ──────────────────────────────────────────────────────────
 
 const SERVER_TOOLS = new Set([
-  'get_project', 'list_proposals', 'create_proposal', 'patch_proposal', 'complete_project',
+  'get_project', 'list_proposals', 'create_proposal', 'patch_proposal',
   'get_board', 'create_task', 'list_tasks', 'get_task', 'patch_task',
   'list_entries', 'post_entry', 'upload_text_attachment', 'get_attachment_content',
 ])
@@ -79,7 +79,7 @@ const DEV_TOOLS = new Set([
   'run_shell', 'start_background_process', 'stop_process', 'kill_port',
   'git_status', 'git_diff', 'git_log', 'fetch_url',
   'search_codebase', 'clone_repo',
-  'harbor_list_apps', 'harbor_register_app', 'harbor_deregister_app',
+  'harbor_list_apps', 'harbor_allocate_port', 'harbor_release_port', 'harbor_register_app', 'harbor_deregister_app',
 ])
 
 function isServerTool(name: string): boolean { return SERVER_TOOLS.has(name) }

@@ -4,21 +4,34 @@ set -euo pipefail
 ###############################################################################
 # generate-crew-bootstrap.sh — AI Crew Bootstrap Script Generator
 #
-# Reads .env and environments.json from the repo root and generates a
-# self-contained bash script that, when run as root on a fresh Ubuntu 22.04
-# VM, installs Node.js 20, clones and builds ai-crew, writes the config
-# files, and wires the crew as a persistent systemd service.
+# Reads .env, environments.json, and the operator-provisioned tokens file,
+# and generates a self-contained bash script that, when run as the non-root
+# guest user on a fresh Ubuntu 24.04 VM (vm-bootstrap interior network),
+# installs Node.js 22 LTS from the signed NodeSource apt repository (no
+# curl|bash), clones ai-crew at a pinned ref, builds it, writes config
+# files 0600, and wires the crew as a user systemd service.
 #
-# Set up your .env and environments.json as you would for a local run, then:
+# Credential diet: the generated script embeds ONLY scoped tokens
+# (captain agent tokens, HARBOR_AGENT_TOKEN, GIT_HOST_CREW_PASSWORD).
+# It refuses a .env containing SERVER_USER_PASSWORD, HARBOR_AUTH_TOKEN
+# (harbor admin), or GIT_HOST_PASSWORD — outward-facing credentials
+# never go on the crew VM. Mint tokens first (operator step):
 #
-#   ./scripts/generate-crew-bootstrap.sh > /tmp/crew-bootstrap.sh
+#   SERVER_BASE_URL=... SERVER_USER_PASSWORD=... CREW_ID=crew-1 \
+#     node scripts/bootstrap-actors.mjs
+#
+# Then:
+#   ./scripts/generate-crew-bootstrap.sh --ref <tag-or-sha> > /tmp/crew-bootstrap.sh
 #   sudo ./vm-setup.sh --name crew-1 --bootstrap /tmp/crew-bootstrap.sh
-#   rm /tmp/crew-bootstrap.sh   # contains secrets — delete after use
+#   rm /tmp/crew-bootstrap.sh   # contains scoped tokens — delete after use
 #
 # The generated script is written to stdout; all logging goes to stderr.
 ###############################################################################
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CREW_REF="${CREW_REF:-}"
+TOKENS_FILE="${TOKENS_FILE:-$HOME/.config/ai-crew/tokens.json}"
+NODE_MAJOR=22
 
 # ─── Logging (all to stderr so stdout stays clean for the generated script) ──
 
@@ -31,186 +44,199 @@ info()  { echo -e "${GREEN}[INFO]${NC} $*" >&2; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*" >&2; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
-# ─── Usage ───────────────────────────────────────────────────────────────────
-
 usage() {
     cat <<EOF >&2
-Usage: $(basename "$0") > /tmp/crew-bootstrap.sh
+Usage: $(basename "$0") --ref <tag-or-sha> [--tokens-file <path>] > /tmp/crew-bootstrap.sh
 
 Generate a self-contained bootstrap script for an ai-crew VM deployment.
 
-Reads .env and environments.json from the repo root (set them up as you
-would for a local run) and bakes them into a bootstrap script that installs
-Node.js 20, clones and builds ai-crew, writes the config files, and registers
-ai-crew as a persistent systemd service on an Ubuntu 22.04 VM.
-
-REQUIRED FILES (in repo root: ${REPO_ROOT}):
-  .env               — must contain SERVER_BASE_URL, SERVER_USER_PASSWORD, WORK_DIR
-  environments.json  — model endpoint configuration
+REQUIRED:
+  --ref <tag-or-sha>   Pinned ai-crew version to deploy (or CREW_REF env).
+                       Unpinned main is refused.
+  .env                 In repo root; must contain SERVER_BASE_URL.
+                       Must NOT contain SERVER_USER_PASSWORD,
+                       HARBOR_AUTH_TOKEN, or GIT_HOST_PASSWORD.
+  environments.json    Model endpoint configuration (named service URLs).
+  tokens file          Operator-minted captain agent tokens
+                       (default: ~/.config/ai-crew/tokens.json).
 
 OPTIONS:
-  --help   Show this help message and exit
+  --tokens-file <path> Tokens file to embed (or TOKENS_FILE env)
+  --help               Show this help message and exit
 
-EXAMPLE:
-  # 1. Configure as you would for a local run
-  cp .env.example .env && \$EDITOR .env
-  cp environments.example.json environments.json && \$EDITOR environments.json
-
-  # 2. Generate, deploy, and discard
-  ./scripts/generate-crew-bootstrap.sh > /tmp/crew-bootstrap.sh
-  sudo ./vm-setup.sh --name crew-1 --bootstrap /tmp/crew-bootstrap.sh
-  rm /tmp/crew-bootstrap.sh
-
-NOTE: The generated script embeds secrets in plaintext. Delete it after use.
+NOTE: The generated script embeds scoped tokens in plaintext. Delete it
+after use. It never contains the captain user password or harbor admin
+token — the generator refuses those inputs.
 EOF
 }
-
-# ─── CLI argument parsing ────────────────────────────────────────────────────
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --help)
-                usage; exit 0 ;;
-            -*)
-                error "Unrecognized flag: $1"
-                echo "Use --help for usage information." >&2
-                exit 1 ;;
-            *)
-                error "Unrecognized argument: $1"
-                echo "Use --help for usage information." >&2
-                exit 1 ;;
+            --help) usage; exit 0 ;;
+            --ref) CREW_REF="${2:?--ref needs a value}"; shift 2 ;;
+            --tokens-file) TOKENS_FILE="${2:?--tokens-file needs a value}"; shift 2 ;;
+            -*) error "Unrecognized flag: $1"; usage; exit 1 ;;
+            *) error "Unrecognized argument: $1"; usage; exit 1 ;;
         esac
     done
 }
 
-# ─── File validation ─────────────────────────────────────────────────────────
-
 validate_inputs() {
     local ok=1
 
-    if [[ ! -f "${REPO_ROOT}/.env" ]] || [[ ! -s "${REPO_ROOT}/.env" ]]; then
-        error ".env not found or empty at ${REPO_ROOT}/.env"
-        error "Copy .env.example to .env and fill in your values."
+    if [[ -z "$CREW_REF" ]]; then
+        error "No pinned crew version: pass --ref <tag-or-sha> (or set CREW_REF). Unpinned main is refused."
+        ok=0
+    fi
+    if [[ "$CREW_REF" == "main" || "$CREW_REF" == "master" || "$CREW_REF" == "HEAD" ]]; then
+        error "--ref $CREW_REF is not a pin. Use a release tag or full commit SHA."
         ok=0
     fi
 
-    if [[ ! -f "${REPO_ROOT}/environments.json" ]] || [[ ! -s "${REPO_ROOT}/environments.json" ]]; then
-        error "environments.json not found or empty at ${REPO_ROOT}/environments.json"
-        error "Copy environments.example.json to environments.json and fill in your values."
-        ok=0
-    fi
-
-    [[ "$ok" -eq 1 ]] || exit 1
-
-    # Verify required .env keys
-    local required_keys=("SERVER_BASE_URL" "SERVER_USER_PASSWORD" "WORK_DIR")
-    for key in "${required_keys[@]}"; do
-        if ! grep -qE "^${key}=.+" "${REPO_ROOT}/.env"; then
-            error ".env is missing required key: ${key}"
+    for f in ".env" "environments.json"; do
+        if [[ ! -s "${REPO_ROOT}/${f}" ]]; then
+            error "${f} not found or empty at ${REPO_ROOT}/${f}"
             ok=0
         fi
     done
+    if [[ ! -s "$TOKENS_FILE" ]]; then
+        error "Tokens file not found at ${TOKENS_FILE}."
+        error "Mint agent tokens first (operator step, where the captain user password lives):"
+        error "  SERVER_BASE_URL=... SERVER_USER_PASSWORD=... CREW_ID=crew-1 node scripts/bootstrap-actors.mjs"
+        ok=0
+    fi
+    [[ "$ok" -eq 1 ]] || exit 1
 
+    if ! grep -qE '^SERVER_BASE_URL=.+' "${REPO_ROOT}/.env"; then
+        error ".env is missing required key: SERVER_BASE_URL"
+        ok=0
+    fi
+    # Credential diet: refuse outward-facing credentials outright.
+    local forbidden
+    for forbidden in SERVER_USER_PASSWORD HARBOR_AUTH_TOKEN GIT_HOST_PASSWORD; do
+        if grep -qE "^${forbidden}=.+" "${REPO_ROOT}/.env"; then
+            error ".env contains ${forbidden} — refusing to embed an outward-facing credential in a crew VM bootstrap."
+            error "See README \"Credential model\" for the scoped-token replacements."
+            ok=0
+        fi
+    done
+    if ! grep -q '"schemaVersion": 3' "$TOKENS_FILE"; then
+        error "Tokens file ${TOKENS_FILE} is not schemaVersion 3. Re-run scripts/bootstrap-actors.mjs (it reuses recorded actor IDs)."
+        ok=0
+    fi
     [[ "$ok" -eq 1 ]] || exit 1
 }
 
-# ─── Script emission ─────────────────────────────────────────────────────────
-
 emit_bootstrap() {
-    local dot_env env_json work_dir
-
+    local dot_env env_json tokens_json work_dir
     dot_env=$(<"${REPO_ROOT}/.env")
     env_json=$(<"${REPO_ROOT}/environments.json")
-    work_dir=$(grep -E '^WORK_DIR=' "${REPO_ROOT}/.env" | cut -d'=' -f2-)
+    tokens_json=$(<"$TOKENS_FILE")
+    work_dir=$(grep -E '^WORK_DIR=' "${REPO_ROOT}/.env" | cut -d'=' -f2- || true)
+    work_dir="${work_dir:-\$HOME/workspace}"
 
     cat <<SCRIPT
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Generated by generate-crew-bootstrap.sh — contains secrets, do not commit.
+# Generated by generate-crew-bootstrap.sh — contains scoped tokens, do not commit.
+# Pinned ai-crew ref: ${CREW_REF}
 
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-GREEN='\033[0;32m'
-NC='\033[0m'
+info()  { echo "[INFO] \$*"; }
+warn()  { echo "[WARN] \$*" >&2; }
+error() { echo "[ERROR] \$*" >&2; }
 
-info()  { echo -e "\${GREEN}[INFO]\${NC} \$*"; }
-warn()  { echo -e "\${YELLOW}[WARN]\${NC} \$*" >&2; }
-error() { echo -e "\${RED}[ERROR]\${NC} \$*" >&2; }
+# ── Preconditions: non-root guest user on Ubuntu 24.04 ───────────────────────
 
-# ── Idempotency check ────────────────────────────────────────────────────────
+if [[ "\$(id -u)" -eq 0 ]]; then
+    error "Refusing to run as root. Run as the VM's non-root guest user."
+    exit 1
+fi
+if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    if [[ "\${ID:-}" != "ubuntu" || "\${VERSION_ID:-}" != "24.04" ]]; then
+        warn "Expected Ubuntu 24.04, found \${PRETTY_NAME:-unknown} — continuing anyway."
+    fi
+fi
+CREW_HOME="\$HOME/ai-crew"
+STATE_DIR="\$HOME/.config/ai-crew"
 
-if [[ -f /root/ai-crew/.bootstrapped ]]; then
+if [[ -f "\$STATE_DIR/.bootstrapped" ]]; then
     info "Already bootstrapped — skipping setup."
     exit 0
 fi
 
-# ── Step 1: Install Node.js 20 ───────────────────────────────────────────────
+# ── Step 1: Install Node.js ${NODE_MAJOR} LTS (signed apt repo, no curl|bash) ──
 
-info "Installing Node.js 20..."
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt-get install -y nodejs
+if ! command -v node >/dev/null 2>&1 || [[ "\$(node -p 'process.versions.node.split(".")[0]')" != "${NODE_MAJOR}" ]]; then
+    info "Installing Node.js ${NODE_MAJOR} LTS from the NodeSource apt repository..."
+    sudo apt-get update
+    sudo apt-get install -y ca-certificates curl gnupg git
+    sudo install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | sudo gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        | sudo tee /etc/apt/sources.list.d/nodesource.list >/dev/null
+    sudo apt-get update
+    sudo apt-get install -y nodejs
+fi
 node --version
+git --version
 
-# ── Step 2: Clone and build ai-crew ─────────────────────────────────────────
+# ── Step 2: Clone ai-crew at the pinned ref and build ────────────────────────
 
-info "Cloning ai-crew..."
-git clone https://github.com/syntheticmagus/ai-crew.git /root/ai-crew
+info "Cloning ai-crew @ ${CREW_REF}..."
+if [[ -d "\$CREW_HOME/.git" ]]; then
+    git -C "\$CREW_HOME" fetch --tags origin
+else
+    git clone https://github.com/syntheticmagus/ai-crew.git "\$CREW_HOME"
+fi
+git -C "\$CREW_HOME" checkout --detach "${CREW_REF}"
+info "ai-crew at \$(git -C "\$CREW_HOME" rev-parse HEAD)"
 
 info "Building ai-crew..."
-cd /root/ai-crew
+cd "\$CREW_HOME"
 npm ci
 npm run build
 
-# ── Step 3: Write .env ───────────────────────────────────────────────────────
+# ── Step 3: Write config + tokens (0600) ─────────────────────────────────────
 
-info "Writing .env..."
-cat > /root/ai-crew/.env << '__AI_CREW_ENV_EOF__'
+info "Writing .env, environments.json, and tokens file (0600)..."
+umask 077
+cat > "\$CREW_HOME/.env" << '__AI_CREW_ENV_EOF__'
 ${dot_env}
 __AI_CREW_ENV_EOF__
-
-# ── Step 3b: Inject this VM's LAN IP as HARBOR_DEPLOY_HOST ────────────────────
-# ai-harbor's Caddy (on the host box) reverse-proxies to deployed apps, which run
-# here on this VM. It must dial this VM's own LAN IP, so detect it at bootstrap
-# time and substitute it for the __HARBOR_DEPLOY_HOST__ sentinel in .env.
-if grep -q '__HARBOR_DEPLOY_HOST__' /root/ai-crew/.env; then
-    info "Detecting LAN IP for HARBOR_DEPLOY_HOST..."
-    DEPLOY_HOST="\$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+')"
-    [[ -z "\$DEPLOY_HOST" ]] && DEPLOY_HOST="\$(hostname -I | awk '{print \$1}')"
-    if [[ -z "\$DEPLOY_HOST" ]]; then
-        warn "Could not detect LAN IP — set HARBOR_DEPLOY_HOST manually in /root/ai-crew/.env"
-    else
-        sed -i "s|__HARBOR_DEPLOY_HOST__|\${DEPLOY_HOST}|" /root/ai-crew/.env
-        info "HARBOR_DEPLOY_HOST set to \${DEPLOY_HOST}"
-    fi
-fi
-
-# ── Step 4: Write environments.json ─────────────────────────────────────────
-
-info "Writing environments.json..."
-cat > /root/ai-crew/environments.json << '__AI_CREW_ENVJSON_EOF__'
+cat > "\$CREW_HOME/environments.json" << '__AI_CREW_ENVJSON_EOF__'
 ${env_json}
 __AI_CREW_ENVJSON_EOF__
+mkdir -p "\$STATE_DIR"
+chmod 700 "\$STATE_DIR"
+cat > "\$STATE_DIR/tokens.json" << '__AI_CREW_TOKENS_EOF__'
+${tokens_json}
+__AI_CREW_TOKENS_EOF__
+chmod 600 "\$CREW_HOME/.env" "\$CREW_HOME/environments.json" "\$STATE_DIR/tokens.json"
+umask 022
 
-# ── Step 5: Create workspace directory ──────────────────────────────────────
+# ── Step 4: Create workspace directory ───────────────────────────────────────
 
-info "Creating workspace at ${work_dir}..."
-mkdir -p "${work_dir}"
+WORK_DIR_VALUE="${work_dir}"
+info "Creating workspace at \$WORK_DIR_VALUE..."
+mkdir -p "\$WORK_DIR_VALUE"
 
-# ── Step 6: Install ai-crew systemd service ──────────────────────────────────
+# ── Step 5: Install ai-crew user systemd service ─────────────────────────────
 
-info "Installing ai-crew.service..."
-cat > /etc/systemd/system/ai-crew.service << '__AI_CREW_SVC_EOF__'
+info "Installing ai-crew user service..."
+mkdir -p "\$HOME/.config/systemd/user"
+cat > "\$HOME/.config/systemd/user/ai-crew.service" << '__AI_CREW_SVC_EOF__'
 [Unit]
 Description=AI Crew
 After=network.target
-StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root/ai-crew
+WorkingDirectory=%h/ai-crew
 ExecStart=/usr/bin/node dist/index.js
 Restart=on-failure
 RestartSec=10
@@ -218,30 +244,26 @@ StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
 __AI_CREW_SVC_EOF__
 
-# ── Step 7: Enable and start the service ────────────────────────────────────
+systemctl --user daemon-reload
+systemctl --user enable ai-crew.service
+# Keep the user service running across logout/reboot:
+sudo loginctl enable-linger "\$USER" || warn "enable-linger failed — service may stop at logout"
+systemctl --user start ai-crew.service
 
-info "Enabling and starting ai-crew.service..."
-systemctl daemon-reload
-systemctl enable ai-crew.service
-systemctl start ai-crew.service
-
-touch /root/ai-crew/.bootstrapped
-
-info "Done. Check status with: journalctl -u ai-crew -f"
+touch "\$STATE_DIR/.bootstrapped"
+info "Done. Check status with: journalctl --user -u ai-crew -f"
 SCRIPT
 }
-
-# ─── Main ────────────────────────────────────────────────────────────────────
 
 main() {
     parse_args "$@"
     validate_inputs
-    info "Reading config from ${REPO_ROOT}..."
+    info "Reading config from ${REPO_ROOT} (pinned ref: ${CREW_REF})..."
     emit_bootstrap
-    info "Bootstrap script written to stdout." >&2
+    info "Bootstrap script written to stdout. It embeds scoped tokens — delete after use."
 }
 
 main "$@"
