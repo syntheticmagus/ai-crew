@@ -1,223 +1,151 @@
 import * as fs from 'fs'
-import { ApiClient, Actor } from '../client/api-client'
-import { Role, ALL_ROLES, ROLE_DISPLAY_NAME } from '../config/types'
-import { generateIdentity } from './name-generator'
+import * as path from 'path'
+import { ApiClient } from '../client/api-client'
+import { Role, ALL_ROLES } from '../config/types'
 
 // ── Token store shape ──────────────────────────────────────────────────────────
+// Written ONLY by the operator bootstrap (scripts/bootstrap-actors.mjs,
+// run by Justin where the captain user password legitimately lives) and
+// provisioned onto the crew VM. The crew runtime reads it; it never
+// mints tokens, never logs in as the user, never re-bootstraps itself.
 
 export type ActorRecord = {
   actorId: string
   token: string
   displayName: string
   personalName: string
+  /** ISO expiry of this token, when the minting response reported it. */
+  tokenExpiresAt?: string
 }
 
 export type TokenStore = {
-  schemaVersion: 2
+  schemaVersion: 3
+  /** Stable crew identity, e.g. "crew-1". Actor display names carry it
+   *  as a marker so re-bootstrap reuses the same actors (see
+   *  operator-bootstrap.ts — the actor-bloat fix). */
+  crewId: string
   teamName: string
+  /** Captain user actor ID, recorded by the operator at minting time.
+   *  The scheduler uses it to skip user-assigned tasks; it is data,
+   *  not a credential. */
+  userActorId: string
   actors: Record<Role, ActorRecord>
 }
 
-/** Legacy shape written before identity generation was introduced. */
-type LegacyTokenStore = {
-  schemaVersion: 1
-  actors: Record<Role, { actorId: string; token: string; displayName: string }>
-}
+const OPERATOR_REMEDY =
+  'Run the operator bootstrap where the captain user password lives ' +
+  '(never on the crew VM):\n' +
+  '  SERVER_BASE_URL=... SERVER_USER_PASSWORD=... CREW_ID=<crew-id> \\\n' +
+  '    node scripts/bootstrap-actors.mjs\n' +
+  'then provision the resulting tokens file onto this machine (0600). ' +
+  'See README "Credential model".'
 
-// ── ActorStore ─────────────────────────────────────────────────────────────────
+// ── ActorStore (crew runtime: load + validate only) ───────────────────────────
 
 export class ActorStore {
   constructor(private readonly tokensFile: string) {}
 
-  /** Load the token store from disk. Returns null if the file doesn't exist or is malformed. */
-  load(): TokenStore | LegacyTokenStore | null {
-    if (!fs.existsSync(this.tokensFile)) return null
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.tokensFile, 'utf-8'))
-      if (!this.isValid(raw)) {
-        console.warn(`[actor-store] .tokens.json exists but is malformed — will re-bootstrap`)
-        return null
-      }
-      return raw as TokenStore | LegacyTokenStore
-    } catch {
-      console.warn(`[actor-store] Failed to parse .tokens.json — will re-bootstrap`)
-      return null
+  /**
+   * Load the operator-provisioned token store. Throws a clear,
+   * actionable error if it is absent, malformed, or a legacy schema —
+   * the crew never silently re-bootstraps (that path minted duplicate
+   * actors and required the user password on the VM).
+   */
+  load(): TokenStore {
+    if (!fs.existsSync(this.tokensFile)) {
+      throw new Error(
+        `Captain agent tokens not found at ${this.tokensFile}.\n${OPERATOR_REMEDY}`,
+      )
     }
-  }
-
-  /** Atomic write: write to .tokens.json.tmp, then rename. */
-  save(store: TokenStore): void {
-    const tmp = `${this.tokensFile}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8')
-    fs.renameSync(tmp, this.tokensFile)
-    console.log(`[actor-store] Saved actor tokens to ${this.tokensFile}`)
+    let raw: unknown
+    try {
+      raw = JSON.parse(fs.readFileSync(this.tokensFile, 'utf-8'))
+    } catch (err) {
+      throw new Error(`Tokens file ${this.tokensFile} is not valid JSON: ${String(err)}\n${OPERATOR_REMEDY}`)
+    }
+    const problem = validateTokenStoreShape(raw)
+    if (problem) {
+      throw new Error(`Tokens file ${this.tokensFile} is invalid: ${problem}\n${OPERATOR_REMEDY}`)
+    }
+    return raw as TokenStore
   }
 
   /**
-   * Provision all agent actors on the server, mint tokens, and save to disk.
-   * Requires a user-authenticated ApiClient (the only place user credentials are used).
-   *
-   * Reuse strategy: before creating a new actor, look for an existing actor with
-   * the matching display name. If one is found, mint a fresh token for it rather
-   * than creating a duplicate. This keeps actor IDs stable across server resets so
-   * task assignments on existing boards remain valid after token expiry.
-   *
-   * If multiple actors share a display name (accumulated from previous bootstraps
-   * before this fix), the most recently created one is chosen — it is the one most
-   * recently active and most likely to match existing board data.
+   * Validate ALL seven agent tokens against captain (not just the
+   * Architect's): each must authenticate and belong to the recorded
+   * actor. Any failure is a clean startup failure naming the role —
+   * expired/revoked tokens are an operator re-mint, not something the
+   * crew can or should fix itself.
    */
-  async bootstrap(userClient: ApiClient): Promise<TokenStore> {
-    console.log('[actor-store] Bootstrapping agent actors...')
-
-    const { teamName, agentNames } = generateIdentity(ALL_ROLES)
-    console.log(`[actor-store] Team identity: ${teamName}`)
-
-    // Fetch the full actor list once so we can look for reusable IDs.
-    let existingActors: Actor[] = []
-    try {
-      existingActors = await userClient.listActors()
-    } catch {
-      console.warn('[actor-store] Could not list existing actors — will create fresh ones')
-    }
-
-    const actors: Partial<Record<Role, ActorRecord>> = {}
-
+  async validateAll(serverBaseUrl: string, store: TokenStore): Promise<void> {
+    const failures: string[] = []
     for (const role of ALL_ROLES) {
-      const personalName = agentNames[role]
-      const displayName = `${personalName} (${ROLE_DISPLAY_NAME[role]}) · ${teamName}`
-
-      // Pick the most recently created actor with this display name (if any).
-      // On re-bootstrap we use the rich display name, so we won't accidentally reuse
-      // old anonymous actors — they'd have a different displayName format.
-      const existing = existingActors
-        .filter(a => a.displayName === displayName)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
-
-      if (existing) {
-        console.log(`  Reusing actor: ${displayName} (${existing.id}) — minting fresh token`)
-        const { token } = await userClient.createActorToken(existing.id)
-        actors[role] = { actorId: existing.id, token, displayName, personalName }
-      } else {
-        console.log(`  Creating actor: ${displayName}`)
-        const actor = await userClient.createActor(displayName)
-        const { token } = await userClient.createActorToken(actor.id)
-        actors[role] = { actorId: actor.id, token, displayName, personalName }
-        console.log(`  ✓ ${displayName} — actorId: ${actor.id}`)
+      const record = store.actors[role]
+      try {
+        const me = await ApiClient.asAgent(serverBaseUrl, record.token).me()
+        if (me.id !== record.actorId) {
+          failures.push(`${role}: token belongs to actor ${me.id}, tokens file records ${record.actorId}`)
+        }
+      } catch (err) {
+        failures.push(`${role}: token rejected (${String(err)}) — expired, revoked, or captain unreachable`)
       }
     }
-
-    const store: TokenStore = {
-      schemaVersion: 2,
-      teamName,
-      actors: actors as Record<Role, ActorRecord>,
+    if (failures.length > 0) {
+      throw new Error(
+        `Captain agent token validation failed:\n` +
+        failures.map(f => `  - ${f}`).join('\n') +
+        `\n${OPERATOR_REMEDY}`,
+      )
     }
-
-    this.save(store)
-    return store
   }
 
-  /**
-   * Return an ApiClient authenticated as the given role.
-   * Throws if the role is not found in the store.
-   */
-  getClient(role: Role, baseUrl: string, store: TokenStore): ApiClient {
+  /** Return an ApiClient authenticated as the given role. */
+  getClient(
+    role: Role,
+    baseUrl: string,
+    store: TokenStore,
+    onUnauthorized?: () => void,
+  ): ApiClient {
     const record = store.actors[role]
     if (!record) throw new Error(`No actor record for role: ${role}`)
-    return ApiClient.asAgent(baseUrl, record.token)
+    return ApiClient.asAgent(baseUrl, record.token, onUnauthorized)
   }
+}
 
-  /**
-   * Ensure the store is loaded and tokens are valid, bootstrapping from server if needed.
-   * Handles the case where the server database was reset (common in dev): if stored tokens
-   * return 401, automatically discards them and re-provisions fresh actors.
-   *
-   * If a v1 (legacy) store is found, generates identity and patches actor displayNames on
-   * the server before returning, upgrading the file to v2 in place.
-   */
-  async ensure(serverBaseUrl: string, userPassword: string): Promise<TokenStore> {
-    const existing = this.load()
-    if (existing) {
-      // Validate one token before trusting the whole store
-      const testClient = ApiClient.asAgent(serverBaseUrl, existing.actors[Role.Architect].token)
-      const valid = await this.validateToken(testClient)
-      if (valid) {
-        if (existing.schemaVersion === 1) {
-          console.log('[actor-store] Upgrading v1 token store to v2 (adding team identity)...')
-          return await this.upgradeToV2(existing, serverBaseUrl)
-        }
-        console.log(`[actor-store] Loaded existing actor tokens (validated) — Team: ${existing.teamName}`)
-        return existing
-      }
-      console.log('[actor-store] Stored tokens are stale (server may have been reset) — re-bootstrapping')
-    } else {
-      console.log('[actor-store] No existing tokens found — bootstrapping from server')
-    }
+// ── Writing (operator bootstrap only) ──────────────────────────────────────────
 
-    const userClient = await ApiClient.loginAsUser(serverBaseUrl, userPassword)
-    return this.bootstrap(userClient)
+/** Atomic write with tight perms: tmp file 0600, then rename. */
+export function saveTokenStore(tokensFile: string, store: TokenStore): void {
+  fs.mkdirSync(path.dirname(tokensFile), { recursive: true, mode: 0o700 })
+  const tmp = `${tokensFile}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf-8', mode: 0o600 })
+  fs.chmodSync(tmp, 0o600) // in case tmp pre-existed with looser perms
+  fs.renameSync(tmp, tokensFile)
+  fs.chmodSync(tokensFile, 0o600)
+}
+
+// ── Shape validation ───────────────────────────────────────────────────────────
+
+export function validateTokenStoreShape(raw: unknown): string | null {
+  if (typeof raw !== 'object' || raw === null) return 'not an object'
+  const obj = raw as Record<string, unknown>
+  if (obj['schemaVersion'] !== 3) {
+    return `schemaVersion is ${JSON.stringify(obj['schemaVersion'])}, expected 3 ` +
+      '(legacy token stores must be upgraded by the operator bootstrap, ' +
+      'which reuses the recorded actor IDs)'
   }
-
-  // ── Private helpers ──────────────────────────────────────────────────────
-
-  /**
-   * Upgrade a v1 store to v2: generate identity, patch actor displayNames on the server,
-   * and save the enriched store.
-   */
-  private async upgradeToV2(legacy: LegacyTokenStore, serverBaseUrl: string): Promise<TokenStore> {
-    const { teamName, agentNames } = generateIdentity(ALL_ROLES)
-    console.log(`[actor-store] Generated identity for upgrade: ${teamName}`)
-
-    const actors: Partial<Record<Role, ActorRecord>> = {}
-
-    for (const role of ALL_ROLES) {
-      const old = legacy.actors[role]
-      const personalName = agentNames[role]
-      const displayName = `${personalName} (${ROLE_DISPLAY_NAME[role]}) · ${teamName}`
-
-      // Each agent patches its own displayName using its own bearer token.
-      try {
-        const agentClient = ApiClient.asAgent(serverBaseUrl, old.token)
-        await agentClient.patchActorDisplayName(old.actorId, displayName)
-        console.log(`  Updated displayName: ${old.displayName} → ${displayName}`)
-      } catch (err) {
-        console.warn(`  Could not patch displayName for ${role}: ${err}`)
-      }
-
-      actors[role] = { actorId: old.actorId, token: old.token, displayName, personalName }
-    }
-
-    const store: TokenStore = {
-      schemaVersion: 2,
-      teamName,
-      actors: actors as Record<Role, ActorRecord>,
-    }
-
-    this.save(store)
-    return store
-  }
-
-  private async validateToken(client: ApiClient): Promise<boolean> {
-    try {
-      await client.me()
-      return true
-    } catch {
-      return false
+  if (typeof obj['crewId'] !== 'string' || !obj['crewId']) return 'missing crewId'
+  if (typeof obj['teamName'] !== 'string' || !obj['teamName']) return 'missing teamName'
+  if (typeof obj['userActorId'] !== 'string' || !obj['userActorId']) return 'missing userActorId'
+  if (typeof obj['actors'] !== 'object' || obj['actors'] === null) return 'missing actors'
+  const actors = obj['actors'] as Record<string, unknown>
+  for (const role of ALL_ROLES) {
+    const record = actors[role]
+    if (!record || typeof record !== 'object') return `missing actor record for role ${role}`
+    const r = record as Record<string, unknown>
+    for (const field of ['actorId', 'token', 'displayName', 'personalName']) {
+      if (typeof r[field] !== 'string' || !r[field]) return `actor ${role} missing ${field}`
     }
   }
-
-  private isValid(raw: unknown): boolean {
-    if (typeof raw !== 'object' || raw === null) return false
-    const obj = raw as Record<string, unknown>
-    const ver = obj['schemaVersion']
-    if (ver !== 1 && ver !== 2) return false
-    if (typeof obj['actors'] !== 'object' || obj['actors'] === null) return false
-    const actors = obj['actors'] as Record<string, unknown>
-    for (const role of ALL_ROLES) {
-      const record = actors[role]
-      if (!record || typeof record !== 'object') return false
-      const r = record as Record<string, unknown>
-      if (typeof r['actorId'] !== 'string' || typeof r['token'] !== 'string') return false
-    }
-    return true
-  }
+  return null
 }

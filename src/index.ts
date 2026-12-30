@@ -1,10 +1,12 @@
 /**
  * ai-crew — AI Software Development Team
  *
- * Entry point. Loads config, bootstraps actors, starts the polling loop.
+ * Entry point. Loads config, loads + validates the operator-provisioned
+ * agent tokens, starts the polling loop. The crew holds only scoped
+ * tokens; it never logs in as the captain user and never mints tokens.
  */
 
-// Load .env file automatically so you can just run `npm run dev` without
+// Load .env file automatically so you can just run `npm start` without
 // any shell setup. Variables already in the environment take precedence.
 import 'dotenv/config'
 
@@ -26,15 +28,19 @@ async function main(): Promise<void> {
   console.log(`[startup] Poll interval: ${config.pollIntervalMs}ms`)
   console.log(`[startup] Endpoints: ${config.endpoints.map(e => e.name).join(', ')}`)
 
-  // ── Step 2: Bootstrap actors ───────────────────────────────────────────────
-  console.log('\n[startup] Ensuring agent actors are provisioned...')
+  // ── Step 2: Load + validate agent tokens ───────────────────────────────────
+  // Tokens are minted by the operator (scripts/bootstrap-actors.mjs) and
+  // provisioned onto this machine. Absent/invalid = clean startup failure.
+  console.log('\n[startup] Loading agent tokens...')
   const actorStore = new ActorStore(config.tokensFile)
-  const tokenStore = await actorStore.ensure(config.server.baseUrl, config.server.userPassword)
-  console.log(`[startup] Team: ${tokenStore.teamName}`)
-  console.log(`[startup] All agents ready:`)
+  const tokenStore = actorStore.load()
+  await actorStore.validateAll(config.server.baseUrl, tokenStore)
+  console.log(`[startup] Team: ${tokenStore.teamName} (crew ${tokenStore.crewId})`)
+  console.log(`[startup] All agent tokens valid:`)
   for (const role of ALL_ROLES) {
     const record = tokenStore.actors[role]
-    console.log(`  ${role}: ${record.displayName} (${record.actorId})`)
+    const expiry = record.tokenExpiresAt ? `, expires ${record.tokenExpiresAt}` : ''
+    console.log(`  ${role}: ${record.displayName} (${record.actorId}${expiry})`)
   }
 
   // Inject team identity into config so agents can use their names in prompts.
@@ -46,29 +52,34 @@ async function main(): Promise<void> {
   }
 
   // ── Step 3: Build per-role API clients ─────────────────────────────────────
+  // Mid-run token expiry/revocation (401) is a clean fatal with a clear
+  // log, not a retry loop of task failures. The remedy is an operator
+  // re-mint; the crew cannot fix it without user creds it must not hold.
   console.log('\n[startup] Building API clients...')
   const clientByRole: Record<Role, ApiClient> = {} as Record<Role, ApiClient>
   for (const role of ALL_ROLES) {
-    clientByRole[role] = actorStore.getClient(role, config.server.baseUrl, tokenStore)
+    clientByRole[role] = actorStore.getClient(role, config.server.baseUrl, tokenStore, () => {
+      console.error(
+        `\n[fatal] Captain rejected the ${role} agent token (401 — expired or revoked). ` +
+        'Exiting cleanly. Operator: re-run scripts/bootstrap-actors.mjs where the ' +
+        'captain user password lives, re-provision the tokens file, and restart ai-crew.',
+      )
+      process.exit(1)
+    })
   }
 
-  // Also build a user client for operations that require user auth (notifications, etc.)
-  // Note: this client is used sparingly — only for things that require user perspective
-  const userClient = await ApiClient.loginAsUser(config.server.baseUrl, config.server.userPassword)
-  console.log(`[startup] User client authenticated`)
-
-  // ── Step 4: Build workspace manager ───────────────────────────────────────
+  // ── Step 4: Build workspace manager ────────────────────────────────────────
   console.log(`\n[startup] Initializing workspace container at: ${config.workDir}`)
   const workspaceManager = new WorkspaceManager(config.workDir, config.gitHost)
 
   // ── Step 5: Start process ──────────────────────────────────────────────────
   console.log('\n[startup] Starting software team process...\n')
-  const process = new SoftwareTeamProcess(config, tokenStore, clientByRole, workspaceManager, userClient)
+  const process_ = new SoftwareTeamProcess(config, tokenStore, clientByRole, workspaceManager)
 
   // Top-level error handler: log and restart after 30s
   while (true) {
     try {
-      await process.run()
+      await process_.run()
     } catch (err) {
       console.error('\n[main] Unhandled error — restarting in 30s:', err)
       await sleep(30_000)
@@ -91,6 +102,6 @@ process.on('uncaughtException', (err) => {
 })
 
 main().catch(err => {
-  console.error('Fatal startup error:', err)
+  console.error('Fatal startup error:', err instanceof Error ? err.message : err)
   process.exit(1)
 })

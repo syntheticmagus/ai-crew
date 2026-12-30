@@ -35,10 +35,6 @@ export type Attachment = {
   kind: 'text' | 'audio' | 'file'; filename: string; contentType: string
   byteSize: number; storageKey: string; createdAt: string
 }
-export type Notification = {
-  id: string; actorId: string; kind: 'task_assigned' | 'project_done'
-  payload: unknown; read: boolean; createdAt: string; updatedAt: string
-}
 export type PagedResponse<T> = { data: T[]; next_cursor: string | null; total: number }
 
 // ── Changelog types (mirrors reference-team/src/client.ts) ────────────────────
@@ -67,9 +63,10 @@ export type PatchTaskBody = {
 
 // ── Auth types ─────────────────────────────────────────────────────────────────
 
-type Auth =
-  | { type: 'user'; cookie: string }
-  | { type: 'bearer'; token: string }
+// Bearer agent tokens only. The crew never holds the captain user
+// password or a user session; actor/token administration is an
+// operator step (scripts/bootstrap-actors.mjs), not crew runtime code.
+type Auth = { type: 'bearer'; token: string }
 
 // ── ApiError ───────────────────────────────────────────────────────────────────
 
@@ -107,31 +104,19 @@ export class PollCursor {
 const RETRY_DELAYS_MS = [1_000, 4_000, 16_000] // exponential backoff, max 3 retries
 
 export class ApiClient {
-  constructor(readonly baseUrl: string, private auth: Auth) {}
+  constructor(
+    readonly baseUrl: string,
+    private auth: Auth,
+    /** Called on any 401 (expired/revoked token). Mid-run expiry is a
+     *  clean fatal, not a retry loop — see index.ts. */
+    private readonly onUnauthorized?: () => void,
+  ) {}
 
-  static async loginAsUser(baseUrl: string, password: string): Promise<ApiClient> {
-    const res = await fetch(`${baseUrl}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-      redirect: 'manual',
-    })
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}))
-      throw new ApiError(res.status, body, `Login failed: ${res.status}`)
-    }
-    const cookie = res.headers.get('set-cookie') ?? ''
-    return new ApiClient(baseUrl, { type: 'user', cookie })
-  }
-
-  static asAgent(baseUrl: string, token: string): ApiClient {
-    return new ApiClient(baseUrl, { type: 'bearer', token })
+  static asAgent(baseUrl: string, token: string, onUnauthorized?: () => void): ApiClient {
+    return new ApiClient(baseUrl, { type: 'bearer', token }, onUnauthorized)
   }
 
   private authHeaders(): Record<string, string> {
-    if (this.auth.type === 'user') {
-      return { Cookie: this.auth.cookie }
-    }
     return { Authorization: `Bearer ${this.auth.token}` }
   }
 
@@ -170,6 +155,7 @@ export class ApiClient {
 
         if (!res.ok) {
           const body = await res.json().catch(() => ({}))
+          if (res.status === 401) this.onUnauthorized?.()
           throw new ApiError(res.status, body, `${init?.method ?? 'GET'} ${path} → ${res.status}`)
         }
 
@@ -191,38 +177,7 @@ export class ApiClient {
     return this.apiFetch('/auth/me')
   }
 
-  // ── Actors ─────────────────────────────────────────────────────────────────
-
-  createActor(displayName: string): Promise<Actor> {
-    return this.apiFetch('/api/actors', {
-      method: 'POST',
-      body: JSON.stringify({ display_name: displayName }),
-    })
-  }
-
-  patchActorDisplayName(actorId: string, displayName: string): Promise<Actor> {
-    return this.apiFetch(`/api/actors/${actorId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ display_name: displayName }),
-    })
-  }
-
-  createActorToken(actorId: string): Promise<{ token: string }> {
-    return this.apiFetch(`/api/actors/${actorId}/tokens`, { method: 'POST', body: JSON.stringify({}) })
-  }
-
-  listActors(): Promise<Actor[]> {
-    return this.apiFetch('/api/actors')
-  }
-
   // ── Projects ───────────────────────────────────────────────────────────────
-
-  createProject(rfp: string): Promise<Project> {
-    return this.apiFetch('/api/projects', {
-      method: 'POST',
-      body: JSON.stringify({ rfp }),
-    })
-  }
 
   listProjects(params?: Record<string, string>): Promise<PagedResponse<Project>> {
     return this.apiFetch('/api/projects?' + new URLSearchParams(params))
@@ -237,13 +192,6 @@ export class ApiClient {
 
   getProject(id: string): Promise<Project> {
     return this.apiFetch(`/api/projects/${id}`)
-  }
-
-  patchProject(id: string, rfp: string): Promise<Project> {
-    return this.apiFetch(`/api/projects/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ rfp }),
-    })
   }
 
   listProposals(projectId: string, params?: Record<string, string>): Promise<PagedResponse<Proposal>> {
@@ -262,21 +210,6 @@ export class ApiClient {
       method: 'PATCH',
       body: JSON.stringify({ content }),
     })
-  }
-
-  selectProposal(projectId: string, proposalId: string): Promise<Project> {
-    return this.apiFetch(`/api/projects/${projectId}/select`, {
-      method: 'POST',
-      body: JSON.stringify({ proposal_id: proposalId }),
-    })
-  }
-
-  completeProject(projectId: string): Promise<Project> {
-    return this.apiFetch(`/api/projects/${projectId}/complete`, { method: 'POST', body: JSON.stringify({}) })
-  }
-
-  deleteProject(projectId: string): Promise<void> {
-    return this.apiFetch(`/api/projects/${projectId}`, { method: 'DELETE' })
   }
 
   createBoard(projectId: string, schema: unknown): Promise<Board> {
@@ -333,7 +266,7 @@ export class ApiClient {
     const tasks: Task[] = []
     let cursor: string | null = null
     do {
-      const params: Record<string, string> = { limit: '1000' }
+      const params: Record<string, string> = { limit: '100' }
       if (updatedSince) params['updated_since'] = updatedSince
       if (summary)      params['summary'] = 'true'
       if (cursor)       params['cursor'] = cursor
@@ -366,7 +299,7 @@ export class ApiClient {
     const entries: ConversationEntry[] = []
     let cursor: string | null = null
     do {
-      const params: Record<string, string> = { limit: '1000' }
+      const params: Record<string, string> = { limit: '100' }
       if (cursor) params['cursor'] = cursor
       const page = await this.listEntries(convId, params)
       entries.push(...page.data)
@@ -444,29 +377,6 @@ export class ApiClient {
     return { data, contentType }
   }
 
-  // ── Notifications ──────────────────────────────────────────────────────────
-
-  listNotifications(params?: Record<string, string>): Promise<PagedResponse<Notification>> {
-    return this.apiFetch('/api/notifications?' + new URLSearchParams(params))
-  }
-
-  markRead(id: string): Promise<Notification> {
-    return this.apiFetch(`/api/notifications/${id}/read`, { method: 'POST', body: JSON.stringify({}) })
-  }
-
-  // ── Raw fetch (for diagnostics / tests that expect non-2xx) ───────────────
-
-  async rawFetch(path: string, init?: RequestInit & { skipContentType?: boolean }): Promise<{ status: number; body: unknown }> {
-    const { skipContentType, ...fetchInit } = init ?? {}
-    const headers: Record<string, string> = {
-      ...this.authHeaders(),
-      ...(skipContentType ? {} : { 'Content-Type': 'application/json' }),
-      ...(init?.headers as Record<string, string> ?? {}),
-    }
-    const res = await fetch(`${this.baseUrl}${path}`, { ...fetchInit, headers, redirect: 'manual' })
-    const body = await res.json().catch(() => null)
-    return { status: res.status, body }
-  }
 }
 
 // ── Utilities ──────────────────────────────────────────────────────────────────

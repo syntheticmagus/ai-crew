@@ -4,7 +4,7 @@ import { Role } from '../config/types'
 // ── Board schema ───────────────────────────────────────────────────────────────
 // This is the opaque JSON blob submitted to the server when the team instantiates
 // a board. It declares the team's agents, rich statuses, and descriptive dynamics.
-// The server stores but never interprets this blob.
+// Captain's roster scoping reads agents[].id — that key name is load-bearing.
 
 export function buildBoardSchema(actors: TokenStore['actors']): object {
   return {
@@ -18,49 +18,49 @@ export function buildBoardSchema(actors: TokenStore['actors']): object {
      */
     agents: [
       {
-        actor_id: actors[Role.Architect].actorId,
+        id: actors[Role.Architect].actorId,
         display_name: 'Architect',
         title: 'Architect',
         capabilities: ['architecture'],
         description: 'Bids on projects and owns the proposal contract. Does not implement.',
       },
       {
-        actor_id: actors[Role.Executive].actorId,
+        id: actors[Role.Executive].actorId,
         display_name: 'Executive',
         title: 'Executive',
         capabilities: ['planning'],
         description: 'Owns progress toward the proposal. Chooses Stages. Decides done-or-next.',
       },
       {
-        actor_id: actors[Role.PM].actorId,
+        id: actors[Role.PM].actorId,
         display_name: 'PM',
         title: 'Project Manager',
         capabilities: ['planning'],
         description: 'Decomposes Stage Specs into Tasks. Revises tasks on escalation.',
       },
       {
-        actor_id: actors[Role.Developer].actorId,
+        id: actors[Role.Developer].actorId,
         display_name: 'Developer',
         title: 'Developer',
         capabilities: ['coding'],
         description: 'Sole active editor of the codebase. Implements tasks and unit tests.',
       },
       {
-        actor_id: actors[Role.Reviewer].actorId,
+        id: actors[Role.Reviewer].actorId,
         display_name: 'Reviewer',
         title: 'Reviewer',
         capabilities: ['review'],
         description: 'Reviews implementations. Approves (squash-merge) or returns for changes.',
       },
       {
-        actor_id: actors[Role.Tester].actorId,
+        id: actors[Role.Tester].actorId,
         display_name: 'Tester',
         title: 'Tester',
         capabilities: ['testing'],
         description: 'Builds and runs the Stage in-VM. Files bugs or writes the Stage Report.',
       },
       {
-        actor_id: actors[Role.Sysadmin].actorId,
+        id: actors[Role.Sysadmin].actorId,
         display_name: 'Sysadmin',
         title: 'Systems Administrator',
         capabilities: ['deployment'],
