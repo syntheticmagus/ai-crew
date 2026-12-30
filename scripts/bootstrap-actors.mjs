@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Operator bootstrap: mint/re-mint the crew's captain agent tokens.
 //
-// Run by Justin wherever the captain user password legitimately lives —
+// Run by operator wherever the captain user password legitimately lives —
 // NEVER on the crew VM (the crew holds only scoped agent tokens).
 //
 //   npm ci && npm run build
