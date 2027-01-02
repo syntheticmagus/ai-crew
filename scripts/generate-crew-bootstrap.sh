@@ -247,10 +247,18 @@ StandardError=journal
 WantedBy=default.target
 __AI_CREW_SVC_EOF__
 
+# This bootstrap may run from a system service (bootstrap.service)
+# with no user session, where systemctl --user has no bus to talk to.
+# Enable linger FIRST so the user manager starts, point
+# XDG_RUNTIME_DIR at it, and wait for its bus socket.
+sudo loginctl enable-linger "\$USER" || warn "enable-linger failed — service may stop at logout"
+export XDG_RUNTIME_DIR="/run/user/\$(id -u)"
+for _try in \$(seq 1 30); do
+    [[ -S "\$XDG_RUNTIME_DIR/bus" ]] && break
+    sleep 1
+done
 systemctl --user daemon-reload
 systemctl --user enable ai-crew.service
-# Keep the user service running across logout/reboot:
-sudo loginctl enable-linger "\$USER" || warn "enable-linger failed — service may stop at logout"
 systemctl --user start ai-crew.service
 
 touch "\$STATE_DIR/.bootstrapped"
